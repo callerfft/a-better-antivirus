@@ -1,0 +1,12 @@
+[package]
+name = "aba-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aba-core = { path = "../aba-core" }
+clap.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

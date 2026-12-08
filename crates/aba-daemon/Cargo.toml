@@ -1,0 +1,13 @@
+[package]
+name = "aba-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aba-core = { path = "../aba-core" }
+clap.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+windows-sys.workspace = true

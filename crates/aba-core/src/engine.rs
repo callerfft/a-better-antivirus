@@ -1,0 +1,406 @@
+use crate::config::{AbaConfig, ResponseMode};
+use crate::detector::{EventLogDetector, FileAccessEvent};
+use crate::error::Result;
+use crate::forensics::{save_incident, IncidentSnapshot};
+use crate::manifest::{normalize_win_path_str, sha256_file, CanaryEntry, CanaryManifest};
+use crate::network::{
+    list_tcp_connections, terminate_all_tcp_connections, terminate_process_tcp_connections,
+    WfpGuard,
+};
+use crate::process::{
+    query_process_creation_time, query_process_image_path, resume_process, suspend_process,
+    terminate_process, ProcessSnapshot, SignatureStatus,
+};
+use crate::whitelist::{TrustVerdict, WhitelistManager};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex, RwLock};
+use tracing::{error, info, warn};
+
+/// Текущее состояние работающего движка (для CLI `status`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineStatus {
+    pub mode: ResponseMode,
+    pub canary_count: usize,
+    pub frozen_pids: Vec<u32>,
+    pub blocked_apps_count: usize,
+    pub killswitch_active: bool,
+    pub incidents_count: usize,
+}
+
+/// Главный координатор защиты: связывает детектор 4663, белый список, заморозку и WFP.
+pub struct ProtectionEngine {
+    config: RwLock<AbaConfig>,
+    canary_index: RwLock<HashMap<String, CanaryEntry>>,
+    whitelist: WhitelistManager,
+    wfp: Mutex<Option<WfpGuard>>,
+    frozen_pids: Mutex<HashSet<u32>>,
+    incidents: Mutex<Vec<IncidentSnapshot>>,
+}
+
+impl ProtectionEngine {
+    pub fn new(config: AbaConfig, manifest: &CanaryManifest, enable_wfp: bool) -> Result<Arc<Self>> {
+        let wfp_guard = if enable_wfp {
+            Some(WfpGuard::open()?)
+        } else {
+            None
+        };
+
+        let whitelist = WhitelistManager::new(&config.custom_allowed_binaries);
+        let canary_index = manifest.build_lookup_index();
+
+        Ok(Arc::new(Self {
+            config: RwLock::new(config),
+            canary_index: RwLock::new(canary_index),
+            whitelist,
+            wfp: Mutex::new(wfp_guard),
+            frozen_pids: Mutex::new(HashSet::new()),
+            incidents: Mutex::new(Vec::new()),
+        }))
+    }
+
+    /// Запускает живую подписку на Windows Security Event Log (Event ID 4663).
+    pub fn start_detector(self: &Arc<Self>) -> Result<EventLogDetector> {
+        let engine = Arc::clone(self);
+        EventLogDetector::start(Arc::new(move |evt| {
+            engine.handle_event(evt);
+        }))
+    }
+
+    /// Горячий путь обработки события доступа к файлу.
+    /// Реализует паттерн `Suspend-First -> Network Isolate -> Deep Verify -> Forensics`.
+    pub fn handle_event(&self, event: FileAccessEvent) {
+        let norm_obj = normalize_win_path_str(&event.object_name);
+
+        // 1. O(1) проверка — является ли открытый файл нашей приманкой
+        let canary = {
+            let Ok(idx) = self.canary_index.read() else {
+                return;
+            };
+            match idx.get(&norm_obj) {
+                Some(entry) => entry.clone(),
+                None => return,
+            }
+        };
+
+        let pid = event.process_id;
+        let creation_time = query_process_creation_time(pid);
+        let image_path = query_process_image_path(pid).or_else(|| {
+            if event.process_name.is_empty() {
+                None
+            } else {
+                Some(event.process_name.clone())
+            }
+        });
+
+        // 2. Быстрая проверка ДО заморозки (Protected System List + PID cache)
+        if let Some(pre_verdict) =
+            self.whitelist
+                .fast_precheck(pid, creation_time, image_path.as_deref())
+        {
+            match pre_verdict {
+                TrustVerdict::ProtectedSystem(reason) => {
+                    warn!(
+                        pid,
+                        path = ?image_path,
+                        canary = %canary.id,
+                        %reason,
+                        "Защищенный системный процесс коснулся приманки — заморозка пропущена"
+                    );
+                    return;
+                }
+                TrustVerdict::Trusted(_) => {
+                    return;
+                }
+                TrustVerdict::Suspicious { .. } => {
+                    // Попадание в кеш как уже известный подозрительный процесс — продолжаем изоляцию
+                }
+            }
+        }
+
+        // Если этот PID уже заморожен нами ранее (например, шквал событий от того же процесса) — не дублируем
+        {
+            if let Ok(frozen) = self.frozen_pids.lock() {
+                if frozen.contains(&pid) {
+                    return;
+                }
+            }
+        }
+
+        let cfg = match self.config.read() {
+            Ok(c) => c.clone(),
+            Err(_) => return,
+        };
+
+        // 3. Паттерн Suspend-First: в активных режимах мгновенно замораживаем процесс ДО проверки подписи!
+        let mut suspended_now = false;
+        let mut frozen_children = Vec::new();
+        if cfg.mode != ResponseMode::DryRun {
+            match suspend_process(pid) {
+                Ok(()) => {
+                    suspended_now = true;
+                }
+                Err(err) => {
+                    warn!(pid, %err, "Не удалось заморозить процесс на этапе Suspend-First");
+                }
+            }
+        }
+
+        // 4. Глубокая верификация (WinVerifyTrust + LOLBins + контекст)
+        let verdict = self
+            .whitelist
+            .deep_verify(pid, creation_time, image_path.as_deref());
+
+        match verdict {
+            TrustVerdict::ProtectedSystem(reason) | TrustVerdict::Trusted(reason) => {
+                // Ложная тревога на доверенный процесс: мгновенно размораживаем!
+                if suspended_now {
+                    let _ = resume_process(pid);
+                }
+                info!(
+                    pid,
+                    path = ?image_path,
+                    canary = %canary.id,
+                    %reason,
+                    "Процесс подтвержден как доверенный и пропущен"
+                );
+                return;
+            }
+            TrustVerdict::Suspicious { reason, signature } => {
+                self.contain_threat(
+                    &cfg,
+                    &event,
+                    &canary,
+                    image_path,
+                    signature,
+                    reason,
+                    suspended_now,
+                    &mut frozen_children,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn contain_threat(
+        &self,
+        cfg: &AbaConfig,
+        event: &FileAccessEvent,
+        canary: &CanaryEntry,
+        image_path: Option<String>,
+        signature: SignatureStatus,
+        reason: String,
+        suspended_now: bool,
+        frozen_children: &mut Vec<u32>,
+    ) {
+        let pid = event.process_id;
+        let tcp_snapshot = list_tcp_connections(Some(pid));
+
+        let mut tcp_killed = 0usize;
+        let mut wfp_added = 0usize;
+        let mut killswitch_triggered = false;
+
+        if cfg.mode != ResponseMode::DryRun {
+            // Заморозка дочерних процессов (защита от многопроцессной эксфильтрации)
+            if cfg.freeze_children {
+                let snap = ProcessSnapshot::capture();
+                for child_pid in snap.descendants(pid) {
+                    let child_path = query_process_image_path(child_pid);
+                    let child_ct = query_process_creation_time(child_pid);
+                    if matches!(
+                        self.whitelist
+                            .fast_precheck(child_pid, child_ct, child_path.as_deref()),
+                        Some(TrustVerdict::ProtectedSystem(_))
+                    ) {
+                        continue;
+                    }
+                    if suspend_process(child_pid).is_ok() {
+                        frozen_children.push(child_pid);
+                    }
+                }
+            }
+
+            if let Ok(mut frozen) = self.frozen_pids.lock() {
+                if suspended_now {
+                    frozen.insert(pid);
+                }
+                for &c in frozen_children.iter() {
+                    frozen.insert(c);
+                }
+            }
+
+            match cfg.mode {
+                ResponseMode::DryRun => {}
+                ResponseMode::Isolate => {
+                    tcp_killed += terminate_process_tcp_connections(pid);
+                    for &c in frozen_children.iter() {
+                        tcp_killed += terminate_process_tcp_connections(c);
+                    }
+                    if let Ok(mut wfp_lock) = self.wfp.lock() {
+                        if let Some(wfp) = wfp_lock.as_mut() {
+                            if let Some(ref img) = image_path {
+                                match wfp.block_process_image(img) {
+                                    Ok(n) => wfp_added += n,
+                                    Err(err) => error!(%err, path = %img, "Ошибка WFP-блока процесса"),
+                                }
+                            }
+                            for &c in frozen_children.iter() {
+                                if let Some(child_img) = query_process_image_path(c) {
+                                    if let Ok(n) = wfp.block_process_image(&child_img) {
+                                        wfp_added += n;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ResponseMode::KillSwitch => {
+                    tcp_killed = terminate_all_tcp_connections(cfg.killswitch_block_loopback);
+                    if let Ok(mut wfp_lock) = self.wfp.lock() {
+                        if let Some(wfp) = wfp_lock.as_mut() {
+                            match wfp.activate_kill_switch(cfg.killswitch_block_loopback) {
+                                Ok(n) => {
+                                    wfp_added = n;
+                                    killswitch_triggered = true;
+                                }
+                                Err(err) => error!(%err, "Ошибка активации WFP Kill-Switch"),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let reaction_latency_ms = event.detected_at.elapsed().as_secs_f64() * 1000.0;
+        let image_sha256 = image_path
+            .as_deref()
+            .and_then(|p| sha256_file(Path::new(p)).ok());
+
+        let now = Utc::now();
+        let incident_id = format!("inc_{}_{}", now.format("%Y%m%d_%H%M%S_%3f"), pid);
+
+        let snapshot = IncidentSnapshot {
+            id: incident_id.clone(),
+            timestamp: now,
+            mode: cfg.mode,
+            canary_id: canary.id.clone(),
+            canary_path: canary.path.display().to_string(),
+            access_mask: event.access_mask,
+            subject_user: event.subject_user.clone(),
+            pid,
+            frozen_child_pids: frozen_children.clone(),
+            image_path: image_path.clone(),
+            image_sha256,
+            signature,
+            verdict_reason: reason,
+            process_suspended: suspended_now,
+            tcp_connections_killed: tcp_killed,
+            wfp_filters_added: wfp_added,
+            killswitch_triggered,
+            reaction_latency_ms,
+            tcp_snapshot,
+        };
+
+        error!(
+            incident_id = %snapshot.id,
+            mode = %cfg.mode,
+            pid,
+            image = ?image_path,
+            canary = %canary.id,
+            suspended = suspended_now,
+            tcp_killed,
+            wfp_added,
+            killswitch = killswitch_triggered,
+            latency_ms = format!("{:.2}", reaction_latency_ms),
+            "ТРЕВОГА: обнаружен доступ к файлу-приманке!"
+        );
+
+        if let Err(err) = save_incident(&cfg.incidents_dir(), &snapshot) {
+            error!(%err, "Не удалось сохранить форензик-снимок инцидента");
+        }
+
+        if let Ok(mut list) = self.incidents.lock() {
+            list.push(snapshot);
+        }
+    }
+
+    pub fn set_mode(&self, mode: ResponseMode) {
+        if let Ok(mut cfg) = self.config.write() {
+            cfg.mode = mode;
+            info!(%mode, "Режим реакции обновлен");
+        }
+    }
+
+    pub fn resume_frozen_pid(&self, pid: u32) -> Result<()> {
+        resume_process(pid)?;
+        if let Ok(mut frozen) = self.frozen_pids.lock() {
+            frozen.remove(&pid);
+        }
+        if let Some(img) = query_process_image_path(pid) {
+            if let Ok(mut wfp_lock) = self.wfp.lock() {
+                if let Some(wfp) = wfp_lock.as_mut() {
+                    wfp.unblock_process_image(&img);
+                }
+            }
+        }
+        info!(pid, "Процесс разморожен и разблокирован по команде пользователя");
+        Ok(())
+    }
+
+    pub fn kill_frozen_pid(&self, pid: u32) -> Result<()> {
+        terminate_process(pid)?;
+        if let Ok(mut frozen) = self.frozen_pids.lock() {
+            frozen.remove(&pid);
+        }
+        info!(pid, "Замороженный процесс завершен по команде пользователя");
+        Ok(())
+    }
+
+    pub fn restore_network(&self) -> usize {
+        if let Ok(mut wfp_lock) = self.wfp.lock() {
+            if let Some(wfp) = wfp_lock.as_mut() {
+                return wfp.restore_all();
+            }
+        }
+        0
+    }
+
+    pub fn status(&self) -> EngineStatus {
+        let mode = self
+            .config
+            .read()
+            .map(|c| c.mode)
+            .unwrap_or(ResponseMode::DryRun);
+        let canary_count = self.canary_index.read().map(|i| i.len()).unwrap_or(0);
+        let frozen_pids = self
+            .frozen_pids
+            .lock()
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default();
+        let (blocked_apps_count, killswitch_active) = self
+            .wfp
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|w| (w.blocked_app_count(), w.is_killswitch_active())))
+            .unwrap_or((0, false));
+        let incidents_count = self.incidents.lock().map(|i| i.len()).unwrap_or(0);
+
+        EngineStatus {
+            mode,
+            canary_count,
+            frozen_pids,
+            blocked_apps_count,
+            killswitch_active,
+            incidents_count,
+        }
+    }
+
+    pub fn recent_incidents(&self) -> Vec<IncidentSnapshot> {
+        self.incidents
+            .lock()
+            .map(|list| list.clone())
+            .unwrap_or_default()
+    }
+}
