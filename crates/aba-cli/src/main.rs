@@ -1,4 +1,4 @@
-use aba_core::canary;
+use aba_core::canary::{self, DeployProfile, UserProfileDirs};
 use aba_core::config::{AbaConfig, ResponseMode};
 use aba_core::forensics::load_recent_incidents;
 use aba_core::ipc::{read_token, send_ipc_command, IpcCommand, IpcResponse};
@@ -23,12 +23,22 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Развернуть файлы-приманки в песочнице.
+    /// Развернуть файлы-приманки (sandbox | real | all).
     Deploy {
+        /// Профиль: sandbox, real (боевые приманки в неустановленных программах) или all.
+        #[arg(long, default_value = "all")]
+        profile: DeployProfile,
+
         /// Пропустить установку SACL аудита (для безопасной проверки генерации файлов без прав админа).
         #[arg(long, default_value_t = false)]
         no_sacl: bool,
+
+        /// Опциональный путь к профилю пользователя.
+        #[arg(long)]
+        user_profile: Option<PathBuf>,
     },
+    /// Показать список всех активных приманок из манифеста.
+    List,
     /// Проверить целостность (SHA-256) всех развернутых приманок.
     Verify,
     /// Удалить все приманки, созданные системой.
@@ -66,13 +76,24 @@ fn main() {
     let config = AbaConfig::with_data_dir(abs_data_dir);
 
     match cli.command {
-        Commands::Deploy { no_sacl } => {
-            match canary::deploy_canaries(&config.sandbox_dir, &config.manifest_path(), !no_sacl) {
+        Commands::Deploy {
+            profile,
+            no_sacl,
+            user_profile,
+        } => {
+            let custom_user_dirs = user_profile.map(UserProfileDirs::from_user_profile);
+            match canary::deploy_with_profile(
+                profile,
+                &config.sandbox_dir,
+                custom_user_dirs,
+                &config.manifest_path(),
+                !no_sacl,
+            ) {
                 Ok(m) => {
                     println!(
-                        "Развернуто приманок: {} (папка: {})",
-                        m.entries.len(),
-                        config.sandbox_dir.display()
+                        "Развернуто приманок (профиль {}): {}",
+                        profile,
+                        m.entries.len()
                     );
                     for e in &m.entries {
                         println!(
@@ -89,6 +110,27 @@ fn main() {
                 }
             }
         }
+        Commands::List => match CanaryManifest::load(&config.manifest_path()) {
+            Ok(m) => {
+                if m.entries.is_empty() {
+                    println!("Приманок в манифесте нет.");
+                } else {
+                    println!("Активные приманки ({}):", m.entries.len());
+                    for e in &m.entries {
+                        println!(
+                            "  - [{}] {} (sacl={})",
+                            e.id,
+                            e.path.display(),
+                            e.sacl_applied
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("Ошибка чтения манифеста: {}", e);
+                std::process::exit(1);
+            }
+        },
         Commands::Verify => match CanaryManifest::load(&config.manifest_path()) {
             Ok(manifest) => {
                 let issues = canary::verify_canaries(&manifest);

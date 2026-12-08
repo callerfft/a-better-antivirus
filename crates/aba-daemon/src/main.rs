@@ -1,4 +1,4 @@
-use aba_core::canary;
+use aba_core::canary::{self, DeployProfile, UserProfileDirs};
 use aba_core::config::{AbaConfig, ResponseMode};
 use aba_core::engine::ProtectionEngine;
 use aba_core::ipc::{generate_and_save_token, serve_ipc};
@@ -32,6 +32,14 @@ struct Args {
     /// Режим реакции: dry-run, isolate (по умолчанию) или killswitch.
     #[arg(long, default_value = "isolate")]
     mode: ResponseMode,
+
+    /// Профиль приманок: sandbox, real (неустановленные браузеры/кошельки) или all (по умолчанию).
+    #[arg(long, default_value = "all")]
+    profile: DeployProfile,
+
+    /// Опциональный путь к профилю пользователя (если запускается от другого админ-аккаунта).
+    #[arg(long)]
+    user_profile: Option<PathBuf>,
 
     /// Автоматически развернуть приманки с SACL при старте.
     #[arg(long, default_value_t = true)]
@@ -76,8 +84,16 @@ fn main() {
     config.ipc_addr = args.ipc_addr;
     config.killswitch_block_loopback = args.killswitch_block_loopback;
 
+    let custom_user_dirs = args.user_profile.map(UserProfileDirs::from_user_profile);
+
     let manifest = if args.deploy {
-        match canary::deploy_canaries(&config.sandbox_dir, &config.manifest_path(), true) {
+        match canary::deploy_with_profile(
+            args.profile,
+            &config.sandbox_dir,
+            custom_user_dirs,
+            &config.manifest_path(),
+            true,
+        ) {
             Ok(m) => m,
             Err(err) => {
                 error!(%err, "Не удалось развернуть приманки и применить SACL");

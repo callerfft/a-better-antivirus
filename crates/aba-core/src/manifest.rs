@@ -12,10 +12,13 @@ use std::path::{Path, PathBuf};
 pub enum CanaryKind {
     BrowserLoginDb,
     BrowserLocalState,
+    BrowserWebData,
     CryptoSeedPhrase,
     CryptoWalletConfig,
     DiscordTokenDb,
+    TelegramSession,
     CloudCredentials,
+    KubeConfig,
     EnvSecrets,
     RansomwareBait,
 }
@@ -38,6 +41,9 @@ pub struct CanaryManifest {
     pub version: u32,
     pub updated_at: DateTime<Utc>,
     pub entries: Vec<CanaryEntry>,
+    /// Директории, созданные самим ABA (для чистого удаления при cleanup без риска задеть чужие папки).
+    #[serde(default)]
+    pub created_dirs: Vec<PathBuf>,
 }
 
 impl CanaryManifest {
@@ -46,6 +52,7 @@ impl CanaryManifest {
             version: 1,
             updated_at: Utc::now(),
             entries: Vec::new(),
+            created_dirs: Vec::new(),
         }
     }
 
