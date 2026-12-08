@@ -23,7 +23,7 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 
 /// Локализационно-независимый GUID сабкатегории "Object Access -> File System" в Windows.
 /// Работает одинаково на русской, английской и любой другой версии Windows.
-const AUDIT_SUBCATEGORY_FILE_SYSTEM_GUID: &str = "{0cce921d-69ae-11d9-bed3-505050505030}";
+const AUDIT_SUBCATEGORY_FILE_SYSTEM_GUID: &str = "{0CCE921D-69AE-11D9-BED3-505054503030}";
 
 /// Проверяет, запущен ли текущий процесс с правами администратора (Elevated).
 pub fn is_elevated() -> bool {
