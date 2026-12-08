@@ -63,7 +63,9 @@ pub fn read_token(token_path: &Path) -> Result<String> {
     Ok(raw.trim().to_string())
 }
 
-/// Запускает локальный IPC-сервер управления в текущем потоке до получения флага `shutdown`.
+/// Запускает локальный IPC-сервер управления в блокирующем event-driven режиме
+/// (0 пробуждений CPU в простое — минимальное энергопотребление).
+/// Для немедленного выхода при установке `shutdown` достаточно выполнить self-connect на `addr`.
 pub fn serve_ipc(
     addr: &str,
     expected_token: String,
@@ -71,18 +73,20 @@ pub fn serve_ipc(
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
     let listener = TcpListener::bind(addr)?;
-    listener.set_nonblocking(true)?;
-    info!(addr, "Локальный IPC-сервер управления запущен");
+    info!(addr, "Локальный IPC-сервер управления запущен (event-driven, 0 wakeups)");
 
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _peer)) => {
+                if shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
                 let _ = handle_client(stream, &expected_token, &engine, &shutdown);
             }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
             Err(err) => {
+                if shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
                 warn!(%err, "Ошибка accept на IPC-сокете");
                 std::thread::sleep(Duration::from_millis(100));
             }

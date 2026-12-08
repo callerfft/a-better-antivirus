@@ -7,6 +7,7 @@ use crate::network::{
     list_tcp_connections, terminate_all_tcp_connections, terminate_process_tcp_connections,
     WfpGuard,
 };
+use crate::notify::notify_threat_async;
 use crate::process::{
     query_process_creation_time, query_process_image_path, resume_process, suspend_process,
     terminate_process, ProcessSnapshot, SignatureStatus,
@@ -320,6 +321,25 @@ impl ProtectionEngine {
         if let Err(err) = save_incident(&cfg.incidents_dir(), &snapshot) {
             error!(%err, "Не удалось сохранить форензик-снимок инцидента");
         }
+
+        // Отправляем нативное уведомление Windows в фоновом потоке
+        let exe_name = image_path
+            .as_deref()
+            .and_then(|p| p.rsplit('\\').next())
+            .unwrap_or("unknown");
+        let title = format!("ABA: Приманка сработала ({})", canary.id);
+        let status_line = if killswitch_triggered {
+            "Заморожен + Kill-Switch сети"
+        } else if suspended_now {
+            "Процесс заморожен, сеть изолирована"
+        } else {
+            "Режим аудита (dry-run)"
+        };
+        let msg = format!(
+            "Процесс: {} (PID {})\nДействие: {}\nРеакция: {:.1} мс",
+            exe_name, pid, status_line, reaction_latency_ms
+        );
+        notify_threat_async(title, msg);
 
         if let Ok(mut list) = self.incidents.lock() {
             list.push(snapshot);

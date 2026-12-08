@@ -60,6 +60,8 @@ enum Commands {
     NetworkRestore,
     /// Остановить работающий демон.
     Shutdown,
+    /// Отправить тестовое системное уведомление Windows.
+    TestNotify,
 }
 
 fn main() {
@@ -193,6 +195,14 @@ fn main() {
         Commands::Kill { pid } => run_ipc(&cli.ipc_addr, &config, IpcCommand::KillProcess { pid }),
         Commands::NetworkRestore => run_ipc(&cli.ipc_addr, &config, IpcCommand::RestoreNetwork),
         Commands::Shutdown => run_ipc(&cli.ipc_addr, &config, IpcCommand::Shutdown),
+        Commands::TestNotify => {
+            println!("Отправка тестового системного уведомления Windows...");
+            aba_core::notify::show_native_notification(
+                "ABA: Тест уведомления",
+                "Медведь пойман! Приманка сработала, процесс заморожен, сеть изолирована.",
+            );
+            println!("Готово.");
+        }
     }
 }
 

@@ -5,6 +5,7 @@ use aba_core::ipc::{generate_and_save_token, serve_ipc};
 use aba_core::manifest::CanaryManifest;
 use aba_core::sacl;
 use clap::Parser;
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -13,10 +14,14 @@ use tracing_subscriber::EnvFilter;
 use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 
 static SHUTDOWN_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+static IPC_WAKE_ADDR: OnceLock<String> = OnceLock::new();
 
 unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> i32 {
     if let Some(flag) = SHUTDOWN_FLAG.get() {
         flag.store(true, Ordering::SeqCst);
+        if let Some(addr) = IPC_WAKE_ADDR.get() {
+            let _ = TcpStream::connect(addr);
+        }
         return 1;
     }
     0
@@ -141,6 +146,7 @@ fn main() {
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let _ = SHUTDOWN_FLAG.set(Arc::clone(&shutdown));
+    let _ = IPC_WAKE_ADDR.set(config.ipc_addr.clone());
     unsafe {
         SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
     }
