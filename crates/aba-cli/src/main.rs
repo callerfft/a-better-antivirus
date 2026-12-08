@@ -1,3 +1,4 @@
+use aba_core::autostart;
 use aba_core::canary::{self, DeployProfile, UserProfileDirs};
 use aba_core::config::{AbaConfig, ResponseMode};
 use aba_core::forensics::load_recent_incidents;
@@ -62,6 +63,29 @@ enum Commands {
     Shutdown,
     /// Отправить тестовое системное уведомление Windows.
     TestNotify,
+    /// Управление автозагрузкой демона через Планировщик заданий Windows.
+    Autostart {
+        #[command(subcommand)]
+        action: AutostartAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AutostartAction {
+    /// Установить автозагрузку при входе в Windows (требует прав Администратора).
+    Install {
+        #[arg(long, default_value = "isolate")]
+        mode: ResponseMode,
+        #[arg(long, default_value = "all")]
+        profile: DeployProfile,
+        /// Сразу запустить демон в фоне после установки задачи.
+        #[arg(long, default_value_t = true)]
+        start_now: bool,
+    },
+    /// Удалить автозагрузку и остановить фоновую задачу (требует прав Администратора).
+    Uninstall,
+    /// Проверить, установлена ли автозагрузка.
+    Status,
 }
 
 fn main() {
@@ -198,11 +222,58 @@ fn main() {
         Commands::TestNotify => {
             println!("Отправка тестового системного уведомления Windows...");
             aba_core::notify::show_native_notification(
-                "ABA: Тест уведомления",
-                "Медведь пойман! Приманка сработала, процесс заморожен, сеть изолирована.",
+                "ABA: Приманка сработала (real_exodus_seed)",
+                "Процесс: fake_stealer.exe (PID 17048)\nДействие: Процесс заморожен, сеть изолирована\nРеакция: 1.4 мс",
             );
             println!("Готово.");
         }
+        Commands::Autostart { action } => match action {
+            AutostartAction::Install {
+                mode,
+                profile,
+                start_now,
+            } => {
+                let cli_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
+                let daemon_exe = cli_exe
+                    .parent()
+                    .map(|p| p.join("aba-daemon.exe"))
+                    .unwrap_or_else(|| PathBuf::from("aba-daemon.exe"));
+                if !daemon_exe.exists() {
+                    eprintln!(
+                        "Не найден бинарник демона рядом с aba-cli: {}",
+                        daemon_exe.display()
+                    );
+                    std::process::exit(1);
+                }
+                match autostart::install_autostart(
+                    &daemon_exe,
+                    &config.data_dir,
+                    mode,
+                    profile,
+                    start_now,
+                ) {
+                    Ok(msg) => println!("OK: {}", msg),
+                    Err(e) => {
+                        eprintln!("Ошибка установки автозагрузки: {}", e);
+                        std::process::exit(1);
+                    }
+                }
+            }
+            AutostartAction::Uninstall => match autostart::uninstall_autostart() {
+                Ok(msg) => println!("OK: {}", msg),
+                Err(e) => {
+                    eprintln!("Ошибка удаления автозагрузки: {}", e);
+                    std::process::exit(1);
+                }
+            },
+            AutostartAction::Status => match autostart::autostart_status() {
+                Ok(msg) => println!("{}", msg),
+                Err(e) => {
+                    eprintln!("Ошибка проверки автозагрузки: {}", e);
+                    std::process::exit(1);
+                }
+            },
+        },
     }
 }
 

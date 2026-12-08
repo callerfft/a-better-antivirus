@@ -1,3 +1,4 @@
+pub mod autostart;
 pub mod canary;
 pub mod config;
 pub mod detector;

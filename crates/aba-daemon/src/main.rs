@@ -5,13 +5,14 @@ use aba_core::ipc::{generate_and_save_token, serve_ipc};
 use aba_core::manifest::CanaryManifest;
 use aba_core::sacl;
 use clap::Parser;
+use std::fs::OpenOptions;
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
-use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+use windows_sys::Win32::System::Console::{FreeConsole, SetConsoleCtrlHandler};
 
 static SHUTDOWN_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 static IPC_WAKE_ADDR: OnceLock<String> = OnceLock::new();
@@ -57,24 +58,14 @@ struct Args {
     /// Адрес локального IPC-сервера.
     #[arg(long, default_value = "127.0.0.1:47921")]
     ipc_addr: String,
+
+    /// Скрытый фоновый режим (скрывает консоль и пишет логи в <data_dir>\aba-daemon.log).
+    #[arg(long, default_value_t = false)]
+    hidden: bool,
 }
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
     let args = Args::parse();
-
-    if !sacl::is_elevated() {
-        error!(
-            "Недостаточно прав: для настройки SACL, подписки на Security Event Log (4663) и WFP \
-             необходимо запустить терминал от имени Администратора."
-        );
-        std::process::exit(1);
-    }
 
     let abs_data_dir = if args.data_dir.is_absolute() {
         args.data_dir
@@ -83,6 +74,43 @@ fn main() {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(args.data_dir)
     };
+
+    if args.hidden {
+        unsafe {
+            FreeConsole();
+        }
+        let _ = std::fs::create_dir_all(&abs_data_dir);
+        let log_path = abs_data_dir.join("aba-daemon.log");
+        if let Ok(file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(Mutex::new(file))
+                .with_env_filter(
+                    EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+                )
+                .init();
+        } else {
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+                )
+                .init();
+        }
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+            )
+            .init();
+    }
+
+    if !sacl::is_elevated() {
+        error!(
+            "Недостаточно прав: для настройки SACL, подписки на Security Event Log (4663) и WFP \
+             необходимо запустить терминал от имени Администратора."
+        );
+        std::process::exit(1);
+    }
 
     let mut config = AbaConfig::with_data_dir(abs_data_dir);
     config.mode = args.mode;
