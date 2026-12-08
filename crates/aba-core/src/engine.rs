@@ -7,7 +7,7 @@ use crate::network::{
     list_tcp_connections, terminate_all_tcp_connections, terminate_process_tcp_connections,
     WfpGuard,
 };
-use crate::notify::notify_threat_async;
+use crate::notify::{prompt_threat_alert_async, AlertUserAction};
 use crate::process::{
     query_process_creation_time, query_process_image_path, resume_process, suspend_process,
     terminate_process, ProcessSnapshot, SignatureStatus,
@@ -72,7 +72,7 @@ impl ProtectionEngine {
 
     /// Горячий путь обработки события доступа к файлу.
     /// Реализует паттерн `Suspend-First -> Network Isolate -> Deep Verify -> Forensics`.
-    pub fn handle_event(&self, event: FileAccessEvent) {
+    pub fn handle_event(self: &Arc<Self>, event: FileAccessEvent) {
         let norm_obj = normalize_win_path_str(&event.object_name);
 
         // 1. O(1) проверка — является ли открытый файл нашей приманкой
@@ -186,7 +186,7 @@ impl ProtectionEngine {
 
     #[allow(clippy::too_many_arguments)]
     fn contain_threat(
-        &self,
+        self: &Arc<Self>,
         cfg: &AbaConfig,
         event: &FileAccessEvent,
         canary: &CanaryEntry,
@@ -322,24 +322,61 @@ impl ProtectionEngine {
             error!(%err, "Не удалось сохранить форензик-снимок инцидента");
         }
 
-        // Отправляем нативное уведомление Windows в фоновом потоке
+        // Показываем нативное окно тревоги поверх всех окон с прямым выбором действия
         let exe_name = image_path
             .as_deref()
             .and_then(|p| p.rsplit('\\').next())
             .unwrap_or("unknown");
-        let title = format!("ABA: Приманка сработала ({})", canary.id);
+        let title = format!("A Better Antivirus — Приманка сработала ({})", canary.id);
         let status_line = if killswitch_triggered {
-            "Заморожен + Kill-Switch сети"
+            "Процесс заморожен + включен Kill-Switch сети"
         } else if suspended_now {
-            "Процесс заморожен, сеть изолирована"
+            "Процесс заморожен, сеть изолирована (WFP)"
         } else {
             "Режим аудита (dry-run)"
         };
         let msg = format!(
-            "Процесс: {} (PID {})\nДействие: {}\nРеакция: {:.1} мс",
-            exe_name, pid, status_line, reaction_latency_ms
+            "Обнаружен доступ к медовой приманке!\n\n\
+             Приманка: {}\n\
+             Файл: {}\n\
+             Процесс: {} (PID {})\n\
+             Путь: {}\n\
+             Статус: {}\n\
+             Время реакции: {:.2} мс\n\n\
+             Завершить (убить) процесс?\n\
+             [Да] — убить процесс\n\
+             [Нет] — разморозить и вернуть сеть\n\
+             [Отмена] — оставить замороженным",
+            canary.id,
+            canary.path.display(),
+            exe_name,
+            pid,
+            image_path.as_deref().unwrap_or("<неизвестно>"),
+            status_line,
+            reaction_latency_ms
         );
-        notify_threat_async(title, msg);
+
+        let engine_ref = Arc::clone(self);
+        let frozen_children_clone = frozen_children.clone();
+        let is_killswitch = killswitch_triggered;
+        prompt_threat_alert_async(title, msg, move |action| match action {
+            AlertUserAction::KillProcess => {
+                let _ = engine_ref.kill_frozen_pid(pid);
+                for cpid in frozen_children_clone {
+                    let _ = engine_ref.kill_frozen_pid(cpid);
+                }
+            }
+            AlertUserAction::ResumeProcess => {
+                let _ = engine_ref.resume_frozen_pid(pid);
+                for cpid in frozen_children_clone {
+                    let _ = engine_ref.resume_frozen_pid(cpid);
+                }
+                if is_killswitch {
+                    engine_ref.restore_network();
+                }
+            }
+            AlertUserAction::KeepFrozen => {}
+        });
 
         if let Ok(mut list) = self.incidents.lock() {
             list.push(snapshot);

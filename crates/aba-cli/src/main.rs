@@ -220,12 +220,20 @@ fn main() {
         Commands::NetworkRestore => run_ipc(&cli.ipc_addr, &config, IpcCommand::RestoreNetwork),
         Commands::Shutdown => run_ipc(&cli.ipc_addr, &config, IpcCommand::Shutdown),
         Commands::TestNotify => {
-            println!("Отправка тестового системного уведомления Windows...");
-            aba_core::notify::show_native_notification(
-                "ABA: Приманка сработала (real_exodus_seed)",
-                "Процесс: fake_stealer.exe (PID 17048)\nДействие: Процесс заморожен, сеть изолирована\nРеакция: 1.4 мс",
+            println!("Открываю окно тревоги поверх всех окон...");
+            let action = aba_core::notify::show_topmost_alert(
+                "A Better Antivirus — Приманка сработала (real_exodus_seed)",
+                "Обнаружен доступ к медовой приманке!\n\n\
+                 Приманка: real_exodus_seed\n\
+                 Процесс: fake_stealer.exe (PID 17048)\n\
+                 Статус: Процесс заморожен, сеть изолирована (WFP)\n\
+                 Время реакции: 1.40 мс\n\n\
+                 Завершить (убить) процесс?\n\
+                 [Да] — убить процесс\n\
+                 [Нет] — разморозить и вернуть сеть\n\
+                 [Отмена] — оставить замороженным",
             );
-            println!("Готово.");
+            println!("Выбрано действие: {:?}", action);
         }
         Commands::Autostart { action } => match action {
             AutostartAction::Install {
