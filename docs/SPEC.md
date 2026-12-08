@@ -1,6 +1,6 @@
 # Техническое задание: Honeypot / Tripwire система защиты (A Better Antivirus)
 
-Рабочая директория проекта: `C:\Users\Yohanson\Documents\Projects\A Better Antivirus`
+Рабочая директория проекта: `<project_root>`
 Рекомендуемый стек: **Rust** (`rustc` и `cargo` уже установлены в системе) + Win32 API (`windows` crate).
 
 ---
@@ -115,7 +115,7 @@ flowchart LR
 ## 4. План поэтапной реализации
 
 ### Этап 1: MVP-ядро и безопасный полигон
-- Инициализация Rust workspace (`aba-core`, `aba-daemon`, `aba-cli`, `aba-sim`) в `C:\Users\Yohanson\Documents\Projects\A Better Antivirus`.
+- Инициализация Rust workspace (`aba-core`, `aba-daemon`, `aba-cli`, `aba-sim`).
 - Реализация менеджера приманок в изолированной тестовой директории (песочнице) + настройка `SACL` и включение `Audit File System`.
 - Движок детекции через `EvtSubscribe` + бинарный `EvtRender` (Event 4663).
 - Реакция: `NtSuspendProcess`, сброс TCP через `SetTcpEntry`, динамическая блокировка через **WFP** (режимы `dry-run`, `isolate`, `killswitch`) с авто-очисткой при выходе (`FWPM_SESSION_FLAG_DYNAMIC`).
@@ -139,4 +139,4 @@ flowchart LR
 
 1. **Язык реализации:** утверждаем **Rust** (уже установлен в системе, лучший выбор для миллисекундной реакции и Win32 API)?
 2. **Политика по умолчанию для первых тестов:** начинаем с безопасной песочницы внутри папки проекта + симулятора `aba-sim`, проверяя оба сетевых режима (`isolate` — блок только процесса и `killswitch` — блок всей сети хоста с автовосстановлением)?
-3. **Приватный GitHub-репозиторий:** инициализируем сразу локальный Git в `C:\Users\Yohanson\Documents\Projects\A Better Antivirus`, а когда создашь пустой приватный репо (или поставишь `gh`), привяжем `origin` и запушим?
+3. **GitHub-репозиторий:** инициализируем локальный Git и пушим проект в удаленный репозиторий.

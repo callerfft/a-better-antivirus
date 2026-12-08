@@ -41,12 +41,19 @@ cargo build --release
 .\target\release\aba-sim.exe stealer --target ".\data\sandbox_canaries\00_Wallets\00_seed_backup_recovery.txt"
 ```
 
-### 4. Управление через CLI
+### 4. Управление через CLI и автозагрузка
 ```powershell
+.\target\release\aba-cli.exe list
 .\target\release\aba-cli.exe status
 .\target\release\aba-cli.exe incidents
 .\target\release\aba-cli.exe kill <PID>
 .\target\release\aba-cli.exe resume <PID>
 .\target\release\aba-cli.exe network-restore
+.\target\release\aba-cli.exe test-notify
 .\target\release\aba-cli.exe cleanup
+
+# Автозагрузка через Планировщик заданий Windows (запускать от Администратора):
+.\target\release\aba-cli.exe autostart install --mode isolate
+.\target\release\aba-cli.exe autostart status
+.\target\release\aba-cli.exe autostart uninstall
 ```
