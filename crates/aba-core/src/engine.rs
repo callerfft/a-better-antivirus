@@ -17,7 +17,9 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 
 /// Текущее состояние работающего движка (для CLI `status`).
@@ -39,6 +41,9 @@ pub struct ProtectionEngine {
     wfp: Mutex<Option<WfpGuard>>,
     frozen_pids: Mutex<HashSet<u32>>,
     incidents: Mutex<Vec<IncidentSnapshot>>,
+    /// Защита от спама окнами тревоги: кулдаун 60 сек на один бинарник + не более 1 открытого окна одновременно.
+    alert_cooldown: Mutex<HashMap<String, Instant>>,
+    alert_window_open: Arc<AtomicBool>,
 }
 
 impl ProtectionEngine {
@@ -59,6 +64,8 @@ impl ProtectionEngine {
             wfp: Mutex::new(wfp_guard),
             frozen_pids: Mutex::new(HashSet::new()),
             incidents: Mutex::new(Vec::new()),
+            alert_cooldown: Mutex::new(HashMap::new()),
+            alert_window_open: Arc::new(AtomicBool::new(false)),
         }))
     }
 
@@ -275,9 +282,17 @@ impl ProtectionEngine {
         }
 
         let reaction_latency_ms = event.detected_at.elapsed().as_secs_f64() * 1000.0;
-        let image_sha256 = image_path
-            .as_deref()
-            .and_then(|p| sha256_file(Path::new(p)).ok());
+
+        // Хешируем бинарник только если он <= 25 МБ (чтобы не блокировать поток Event Log на 100-МБ файлах)
+        let image_sha256 = image_path.as_deref().and_then(|p| {
+            let path = Path::new(p);
+            let meta = std::fs::metadata(path).ok()?;
+            if meta.len() <= 25 * 1024 * 1024 {
+                sha256_file(path).ok()
+            } else {
+                None
+            }
+        });
 
         let now = Utc::now();
         let incident_id = format!("inc_{}_{}", now.format("%Y%m%d_%H%M%S_%3f"), pid);
@@ -322,61 +337,99 @@ impl ProtectionEngine {
             error!(%err, "Не удалось сохранить форензик-снимок инцидента");
         }
 
-        // Показываем нативное окно тревоги поверх всех окон с прямым выбором действия
-        let exe_name = image_path
+        // Проверяем дедупликацию окон тревоги (не спамить несколькими модальными окнами сразу)
+        let dedup_key = image_path
             .as_deref()
-            .and_then(|p| p.rsplit('\\').next())
-            .unwrap_or("unknown");
-        let title = format!("A Better Antivirus — Приманка сработала ({})", canary.id);
-        let status_line = if killswitch_triggered {
-            "Процесс заморожен + включен Kill-Switch сети"
-        } else if suspended_now {
-            "Процесс заморожен, сеть изолирована (WFP)"
-        } else {
-            "Режим аудита (dry-run)"
-        };
-        let msg = format!(
-            "Обнаружен доступ к медовой приманке!\n\n\
-             Приманка: {}\n\
-             Файл: {}\n\
-             Процесс: {} (PID {})\n\
-             Путь: {}\n\
-             Статус: {}\n\
-             Время реакции: {:.2} мс\n\n\
-             Завершить (убить) процесс?\n\
-             [Да] — убить процесс\n\
-             [Нет] — разморозить и вернуть сеть\n\
-             [Отмена] — оставить замороженным",
-            canary.id,
-            canary.path.display(),
-            exe_name,
-            pid,
-            image_path.as_deref().unwrap_or("<неизвестно>"),
-            status_line,
-            reaction_latency_ms
-        );
+            .map(normalize_win_path_str)
+            .unwrap_or_else(|| format!("pid:{}", pid));
 
-        let engine_ref = Arc::clone(self);
-        let frozen_children_clone = frozen_children.clone();
-        let is_killswitch = killswitch_triggered;
-        prompt_threat_alert_async(title, msg, move |action| match action {
-            AlertUserAction::KillProcess => {
-                let _ = engine_ref.kill_frozen_pid(pid);
-                for cpid in frozen_children_clone {
-                    let _ = engine_ref.kill_frozen_pid(cpid);
+        let should_show_alert = {
+            let now_inst = Instant::now();
+            let mut allow = true;
+            if let Ok(mut map) = self.alert_cooldown.lock() {
+                if let Some(prev) = map.get(&dedup_key) {
+                    if now_inst.duration_since(*prev) < Duration::from_secs(60) {
+                        allow = false;
+                    }
+                }
+                if allow {
+                    map.insert(dedup_key, now_inst);
                 }
             }
-            AlertUserAction::ResumeProcess => {
-                let _ = engine_ref.resume_frozen_pid(pid);
-                for cpid in frozen_children_clone {
-                    let _ = engine_ref.resume_frozen_pid(cpid);
-                }
-                if is_killswitch {
-                    engine_ref.restore_network();
-                }
+            if allow {
+                // Одновременно открыто не более одного окна тревоги
+                self.alert_window_open
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            } else {
+                false
             }
-            AlertUserAction::KeepFrozen => {}
-        });
+        };
+
+        if should_show_alert {
+            let exe_name = image_path
+                .as_deref()
+                .and_then(|p| p.rsplit('\\').next())
+                .unwrap_or("unknown");
+            let title = format!("A Better Antivirus — Приманка сработала ({})", canary.id);
+            let status_line = if cfg.mode == ResponseMode::DryRun {
+                "Режим аудита (dry-run)"
+            } else if killswitch_triggered {
+                "Процесс заморожен + включен Kill-Switch сети"
+            } else if suspended_now {
+                "Процесс заморожен, сеть изолирована (WFP)"
+            } else if wfp_added > 0 {
+                "Процесс успел завершиться; сеть бинарника заблокирована (WFP)"
+            } else {
+                "Процесс успел завершиться до заморозки"
+            };
+            let msg = format!(
+                "Обнаружен доступ к медовой приманке!\n\n\
+                 Приманка: {}\n\
+                 Файл: {}\n\
+                 Процесс: {} (PID {})\n\
+                 Путь: {}\n\
+                 Статус: {}\n\
+                 Время реакции: {:.2} мс\n\n\
+                 Завершить (убить) процесс?\n\
+                 [Да] — убить процесс\n\
+                 [Нет] — разморозить и вернуть сеть\n\
+                 [Отмена] — оставить замороженным",
+                canary.id,
+                canary.path.display(),
+                exe_name,
+                pid,
+                image_path.as_deref().unwrap_or("<неизвестно>"),
+                status_line,
+                reaction_latency_ms
+            );
+
+            let engine_ref = Arc::clone(self);
+            let frozen_children_clone = frozen_children.clone();
+            let is_killswitch = killswitch_triggered;
+            let open_flag = Arc::clone(&self.alert_window_open);
+            prompt_threat_alert_async(title, msg, move |action| {
+                open_flag.store(false, Ordering::SeqCst);
+                match action {
+                    AlertUserAction::KillProcess => {
+                        let _ = engine_ref.kill_frozen_pid(pid);
+                        for cpid in frozen_children_clone {
+                            let _ = engine_ref.kill_frozen_pid(cpid);
+                        }
+                    }
+                    AlertUserAction::ResumeProcess => {
+                        let _ = engine_ref.resume_frozen_pid(pid);
+                        for cpid in frozen_children_clone {
+                            let _ = engine_ref.resume_frozen_pid(cpid);
+                        }
+                        if is_killswitch {
+                            engine_ref.restore_network();
+                        }
+                    }
+                    AlertUserAction::KeepFrozen => {}
+                }
+            });
+        }
 
         if let Ok(mut list) = self.incidents.lock() {
             list.push(snapshot);

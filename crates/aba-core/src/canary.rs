@@ -27,15 +27,18 @@ enum UserBaseDir {
     LocalAppData,
     RoamingAppData,
     UserProfile,
+    ProgramFiles,
 }
 
 /// Шаблон боевой цели стилера: разворачивается ТОЛЬКО если корневая папка программы отсутствует
-/// (или уже была создана нами ранее), что гарантирует 0 ложных срабатываний от реального софта.
+/// (или уже была создана нами ранее) и не обнаружен конфликтующий установленный софт.
 struct RealAppBaitTarget {
     app_name: &'static str,
     base: UserBaseDir,
     /// Корневая директория приложения (проверяем её отсутствие перед развертыванием).
     app_root_rel: &'static str,
+    /// Дополнительные маркеры конфликтующего софта (например, Docker Desktop для `.kube`).
+    conflict_indicators: &'static [(UserBaseDir, &'static str)],
     files: &'static [CanaryBlueprint],
 }
 
@@ -128,6 +131,7 @@ const REAL_APP_TARGETS: &[RealAppBaitTarget] = &[
         app_name: "Exodus",
         base: UserBaseDir::RoamingAppData,
         app_root_rel: "Exodus",
+        conflict_indicators: &[],
         files: &[
             CanaryBlueprint {
                 id: "real_exodus_seed",
@@ -145,6 +149,7 @@ const REAL_APP_TARGETS: &[RealAppBaitTarget] = &[
         app_name: "Electrum",
         base: UserBaseDir::RoamingAppData,
         app_root_rel: "Electrum",
+        conflict_indicators: &[],
         files: &[CanaryBlueprint {
             id: "real_electrum_wallet",
             kind: CanaryKind::CryptoSeedPhrase,
@@ -155,6 +160,7 @@ const REAL_APP_TARGETS: &[RealAppBaitTarget] = &[
         app_name: "Atomic Wallet",
         base: UserBaseDir::RoamingAppData,
         app_root_rel: "atomic",
+        conflict_indicators: &[],
         files: &[CanaryBlueprint {
             id: "real_atomic_leveldb",
             kind: CanaryKind::CryptoWalletConfig,
@@ -165,6 +171,7 @@ const REAL_APP_TARGETS: &[RealAppBaitTarget] = &[
         app_name: "Coinomi",
         base: UserBaseDir::RoamingAppData,
         app_root_rel: "Coinomi",
+        conflict_indicators: &[],
         files: &[CanaryBlueprint {
             id: "real_coinomi_wallet",
             kind: CanaryKind::CryptoWalletConfig,
@@ -175,6 +182,7 @@ const REAL_APP_TARGETS: &[RealAppBaitTarget] = &[
         app_name: "Jaxx",
         base: UserBaseDir::RoamingAppData,
         app_root_rel: "Jaxx",
+        conflict_indicators: &[],
         files: &[CanaryBlueprint {
             id: "real_jaxx_leveldb",
             kind: CanaryKind::CryptoWalletConfig,
@@ -186,6 +194,7 @@ const REAL_APP_TARGETS: &[RealAppBaitTarget] = &[
         app_name: "Vivaldi",
         base: UserBaseDir::LocalAppData,
         app_root_rel: r"Vivaldi\User Data",
+        conflict_indicators: &[],
         files: &[
             CanaryBlueprint {
                 id: "real_vivaldi_local_state",
@@ -208,6 +217,7 @@ const REAL_APP_TARGETS: &[RealAppBaitTarget] = &[
         app_name: "Opera Stable",
         base: UserBaseDir::RoamingAppData,
         app_root_rel: r"Opera Software\Opera Stable",
+        conflict_indicators: &[],
         files: &[
             CanaryBlueprint {
                 id: "real_opera_local_state",
@@ -225,6 +235,7 @@ const REAL_APP_TARGETS: &[RealAppBaitTarget] = &[
         app_name: "Opera GX",
         base: UserBaseDir::RoamingAppData,
         app_root_rel: r"Opera Software\Opera GX Stable",
+        conflict_indicators: &[],
         files: &[
             CanaryBlueprint {
                 id: "real_operagx_local_state",
@@ -242,6 +253,7 @@ const REAL_APP_TARGETS: &[RealAppBaitTarget] = &[
         app_name: "Yandex Browser",
         base: UserBaseDir::LocalAppData,
         app_root_rel: r"Yandex\YandexBrowser\User Data",
+        conflict_indicators: &[],
         files: &[
             CanaryBlueprint {
                 id: "real_yandex_local_state",
@@ -260,6 +272,7 @@ const REAL_APP_TARGETS: &[RealAppBaitTarget] = &[
         app_name: "Telegram Desktop",
         base: UserBaseDir::RoamingAppData,
         app_root_rel: "Telegram Desktop",
+        conflict_indicators: &[],
         files: &[CanaryBlueprint {
             id: "real_telegram_key_datas",
             kind: CanaryKind::TelegramSession,
@@ -270,6 +283,7 @@ const REAL_APP_TARGETS: &[RealAppBaitTarget] = &[
         app_name: "Discord Canary",
         base: UserBaseDir::RoamingAppData,
         app_root_rel: "discordcanary",
+        conflict_indicators: &[],
         files: &[CanaryBlueprint {
             id: "real_discordcanary_token",
             kind: CanaryKind::DiscordTokenDb,
@@ -281,6 +295,7 @@ const REAL_APP_TARGETS: &[RealAppBaitTarget] = &[
         app_name: "AWS CLI",
         base: UserBaseDir::UserProfile,
         app_root_rel: ".aws",
+        conflict_indicators: &[(UserBaseDir::ProgramFiles, r"Amazon\AWSCLIV2")],
         files: &[CanaryBlueprint {
             id: "real_aws_credentials",
             kind: CanaryKind::CloudCredentials,
@@ -291,6 +306,12 @@ const REAL_APP_TARGETS: &[RealAppBaitTarget] = &[
         app_name: "Kubernetes",
         base: UserBaseDir::UserProfile,
         app_root_rel: ".kube",
+        // Docker Desktop регулярно обращается к ~/.kube/config (kubectl, com.docker.build)
+        conflict_indicators: &[
+            (UserBaseDir::ProgramFiles, r"Docker\Docker"),
+            (UserBaseDir::RoamingAppData, "Docker"),
+            (UserBaseDir::LocalAppData, "Docker"),
+        ],
         files: &[CanaryBlueprint {
             id: "real_kube_config",
             kind: CanaryKind::KubeConfig,
@@ -305,6 +326,7 @@ pub struct UserProfileDirs {
     pub user_profile: PathBuf,
     pub local_app_data: PathBuf,
     pub roaming_app_data: PathBuf,
+    pub program_files: PathBuf,
 }
 
 impl UserProfileDirs {
@@ -318,21 +340,27 @@ impl UserProfileDirs {
         let roaming_app_data = std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| user_profile.join("AppData").join("Roaming"));
+        let program_files = std::env::var_os("ProgramFiles")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
 
         Ok(Self {
             user_profile,
             local_app_data,
             roaming_app_data,
+            program_files,
         })
     }
 
     pub fn from_user_profile(user_profile: PathBuf) -> Self {
         let local_app_data = user_profile.join("AppData").join("Local");
         let roaming_app_data = user_profile.join("AppData").join("Roaming");
+        let program_files = user_profile.join("Program Files");
         Self {
             user_profile,
             local_app_data,
             roaming_app_data,
+            program_files,
         }
     }
 
@@ -341,6 +369,7 @@ impl UserProfileDirs {
             UserBaseDir::LocalAppData => &self.local_app_data,
             UserBaseDir::RoamingAppData => &self.roaming_app_data,
             UserBaseDir::UserProfile => &self.user_profile,
+            UserBaseDir::ProgramFiles => &self.program_files,
         }
     }
 }
@@ -396,6 +425,40 @@ pub fn deploy_with_profile(
                 .iter()
                 .any(|d| normalize_win_path(d) == norm_root);
 
+            // Проверяем наличие конфликтующего софта (например, Docker Desktop для ~/.kube)
+            let has_conflict = target
+                .conflict_indicators
+                .iter()
+                .any(|(base, rel)| user_dirs.resolve(*base).join(rel).exists());
+            if has_conflict {
+                info!(
+                    app = target.app_name,
+                    "Обнаружен конфликтующий установленный софт (например Docker Desktop) — приманка отключена"
+                );
+                // Если ранее была развернута — аккуратно удаляем из системы и манифеста
+                for bp in target.files {
+                    let p = app_root.join(bp.relative_path);
+                    let norm_p = normalize_win_path(&p);
+                    if manifest
+                        .entries
+                        .iter()
+                        .any(|e| normalize_win_path(&e.path) == norm_p)
+                    {
+                        let _ = fs::remove_file(&p);
+                        manifest
+                            .entries
+                            .retain(|e| normalize_win_path(&e.path) != norm_p);
+                    }
+                }
+                if managed_by_us {
+                    let _ = fs::remove_dir(&app_root);
+                    manifest
+                        .created_dirs
+                        .retain(|d| normalize_win_path(d) != norm_root);
+                }
+                continue;
+            }
+
             // КРИТИЧНО: если папка приложения уже существует и НЕ была создана нами,
             // значит программа реально установлена у пользователя — пропускаем без касания!
             if app_root.exists() && !managed_by_us {
@@ -414,6 +477,9 @@ pub fn deploy_with_profile(
             }
         }
     }
+
+    // Убираем из манифеста удаленные вручную записи
+    manifest.entries.retain(|e| e.path.exists());
 
     manifest.save(manifest_path)?;
     Ok(manifest)
