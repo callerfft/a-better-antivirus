@@ -290,34 +290,9 @@ const REAL_APP_TARGETS: &[RealAppBaitTarget] = &[
             relative_path: r"Local Storage\leveldb\000003.ldb",
         }],
     },
-    // --- Облако и DevOps ---
-    RealAppBaitTarget {
-        app_name: "AWS CLI",
-        base: UserBaseDir::UserProfile,
-        app_root_rel: ".aws",
-        conflict_indicators: &[(UserBaseDir::ProgramFiles, r"Amazon\AWSCLIV2")],
-        files: &[CanaryBlueprint {
-            id: "real_aws_credentials",
-            kind: CanaryKind::CloudCredentials,
-            relative_path: "credentials",
-        }],
-    },
-    RealAppBaitTarget {
-        app_name: "Kubernetes",
-        base: UserBaseDir::UserProfile,
-        app_root_rel: ".kube",
-        // Docker Desktop регулярно обращается к ~/.kube/config (kubectl, com.docker.build)
-        conflict_indicators: &[
-            (UserBaseDir::ProgramFiles, r"Docker\Docker"),
-            (UserBaseDir::RoamingAppData, "Docker"),
-            (UserBaseDir::LocalAppData, "Docker"),
-        ],
-        files: &[CanaryBlueprint {
-            id: "real_kube_config",
-            kind: CanaryKind::KubeConfig,
-            relative_path: "config",
-        }],
-    },
+    // Примечание: ~/.aws и ~/.kube намеренно не добавляются в дефолтный real-профиль,
+    // т.к. стандартные SDK (boto3/Python, Docker Desktop/kubectl, Node/Go клиенты)
+    // автоматически проверяют эти пути при инициализации даже без установленных CLI.
 ];
 
 /// Корневые пути профиля пользователя Windows (позволяет переопределять для тестов или запуска от другого аккаунта).

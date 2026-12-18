@@ -444,7 +444,7 @@ impl ProtectionEngine {
     }
 
     pub fn resume_frozen_pid(&self, pid: u32) -> Result<()> {
-        resume_process(pid)?;
+        let res = resume_process(pid);
         if let Ok(mut frozen) = self.frozen_pids.lock() {
             frozen.remove(&pid);
         }
@@ -455,6 +455,7 @@ impl ProtectionEngine {
                 }
             }
         }
+        res?;
         info!(pid, "Процесс разморожен и разблокирован по команде пользователя");
         Ok(())
     }
